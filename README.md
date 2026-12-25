@@ -9,7 +9,10 @@ that person's own Apple account. UseAlibi starts it and talks to it one JSON obj
 - Apple also wants to know which computer is asking. That answer comes from an "anisette" server,
   by default `https://ani.iloader.app`, which UseAlibi does not run. It gets no email and no
   password. Set `UA_ANISETTE` to use another.
-- The signing key it makes is kept in the computer's own password store.
+- What it needs for the weekly renewal is kept on the computer: the signing key, Apple's token for
+  the developer service and a key to the iPhone, never the password. On a Mac that is the keychain.
+  On Windows it is a folder that only administrators can open (`src/files.rs`), named in `UA_KEEP`;
+  without that it is the Windows password store.
 - It never revokes a certificate.
 
 ## Build

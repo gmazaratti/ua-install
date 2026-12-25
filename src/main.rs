@@ -6,14 +6,23 @@
 //! itself only ever gets a proof of it (SRP), never the password.
 //!
 //! in   {"op":"check"}
-//!      {"op":"install","email":"..","password":"..","app":"C:/..ipa"}
+//!      {"op":"install","email":"..","password":"..","app":"C:/..ipa","sha256":".."}
 //!      {"op":"key","app_id":".."}             a new key for an app that is there
+//!      {"op":"renew","targets":["ip:port"]}   seven more days, through the air. See renew.rs
+//!      {"op":"saved"} {"op":"forget"}         what renewing needs: is it there, and away with it
 //!      {"code":"123456"} {"sms":1} {"devices":true} {"resend":true} {"stop":true}
-//! out  {"at":"login"|"account"|"signing"|"installing"|"key","part":0.4}
+//! out  {"at":"login"|"account"|"signing"|"installing"|"key"|"finding"|"renewing","part":0.4}
 //!      {"ask":"code","sms":false,"numbers":[{"id":1,"last":"12"}],"wrong":false,"choose":false}
 //!      {"done":true,..}   or   {"error":"password","detail":".."}
 
-use std::{path::PathBuf, sync::Arc, time::Duration};
+mod files;
+mod renew;
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use idevice::{
     IdeviceError, IdeviceService,
@@ -32,6 +41,7 @@ use isideload::{
     dev::{developer_session::DeveloperSession, devices::DevicesApi, teams::TeamsApi},
     sideload::{
         SideloaderBuilder, TeamSelection,
+        cert_identity::CertificateIdentity,
         builder::{ExtensionsBehavior, ExtensionsBehaviorSelection, MaxCertsBehavior},
         install,
     },
@@ -160,6 +170,43 @@ mod isideload_report {
     pub use rootcause::Report;
 }
 
+/// Everything this writes goes into one new folder with a name nobody can guess, and the
+/// folder goes when it does.
+static OWN: OnceLock<PathBuf> = OnceLock::new();
+
+fn own_folder() -> std::io::Result<PathBuf> {
+    let to = std::env::temp_dir().join(format!("ua-{}", &uuid::Uuid::new_v4().simple().to_string()[..20]));
+    #[allow(unused_mut)]
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    // Fails if there is anything by that name.
+    make.create(&to)?;
+    Ok(to)
+}
+
+fn leave(with: i32) -> ! {
+    if let Some(d) = OWN.get() {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    std::process::exit(with);
+}
+
+/// The app file, read once: what was checked is what gets signed, whatever happens to the
+/// original meanwhile.
+fn take(app: &Path, sha256: &str, to: &Path) -> Result<PathBuf, Wrong> {
+    let bytes = std::fs::read(app).map_err(|_| wrong("no_app", ""))?;
+    if !sha256.is_empty() {
+        let is: String = ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        if !is.eq_ignore_ascii_case(sha256) {
+            return Err(wrong("no_app", "not the file it should be"));
+        }
+    }
+    let own = to.join("UseAlibi.ipa");
+    std::fs::write(&own, bytes).map_err(|_| wrong("no_app", "cannot be copied"))?;
+    Ok(own)
+}
+
 type Lines = Arc<Mutex<mpsc::UnboundedReceiver<Value>>>;
 
 /// Whatever is typed in. When the app goes away the line closes, and so does this.
@@ -176,7 +223,7 @@ fn listen() -> Lines {
                 break;
             }
         }
-        std::process::exit(3);
+        leave(3);
     });
     Arc::new(Mutex::new(rx))
 }
@@ -229,16 +276,8 @@ fn major(v: &str) -> u32 {
 /// touches this computer's disk.
 async fn key(p: &UsbmuxdProvider, app: &str) -> Result<(), Wrong> {
     at("key", 0.0);
-    // The iPhone lists keys by this name, and an old one must not be answered for a new one.
-    let host = format!("UseAlibi-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
-    let service = RemotePairingLockdownService::connect(p).await?;
-    let mut client = service.into_client(&host)?;
-    let mut file = RpPairingFile::generate(&host);
-    tokio::time::timeout(Duration::from_secs(60), client.connect(&mut file, async || "000000".to_string()))
-        .await
-        .map_err(|_| wrong("trust", "the key was not confirmed in time"))??;
+    let bytes = pair(p).await?.to_bytes();
     at("key", 0.5);
-    let bytes = file.to_bytes();
     let mut last = None;
     // Right after an install the iPhone may not know the app yet.
     for _ in 0..5 {
@@ -254,6 +293,19 @@ async fn key(p: &UsbmuxdProvider, app: &str) -> Result<(), Wrong> {
     Err(wrong("key", last.map(|e| format!("{e}")).unwrap_or_default()))
 }
 
+/// A new key to the iPhone's developer services, which the cable vouches for.
+async fn pair(p: &UsbmuxdProvider) -> Result<RpPairingFile, Wrong> {
+    // The iPhone lists keys by this name, and an old one must not be answered for a new one.
+    let host = format!("UseAlibi-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+    let service = RemotePairingLockdownService::connect(p).await?;
+    let mut client = service.into_client(&host)?;
+    let mut file = RpPairingFile::generate(&host);
+    tokio::time::timeout(Duration::from_secs(60), client.connect(&mut file, async || "000000".to_string()))
+        .await
+        .map_err(|_| wrong("trust", "the key was not confirmed in time"))??;
+    Ok(file)
+}
+
 async fn put(p: &UsbmuxdProvider, app: &str, bytes: &[u8]) -> Result<(), IdeviceError> {
     let mut afc = HouseArrestClient::connect(p).await?.vend_documents(app).await?;
     let to = "/Documents/pairing.plist";
@@ -267,6 +319,22 @@ async fn put(p: &UsbmuxdProvider, app: &str, bytes: &[u8]) -> Result<(), Idevice
         return Err(IdeviceError::InternalError("the key did not arrive whole".into()));
     }
     Ok(())
+}
+
+/// The app and its parts, as Apple knows them, for renewing later.
+fn parts(app: &std::path::Path) -> Vec<(String, String)> {
+    let one = |dir: &std::path::Path| {
+        let i: plist::Dictionary = plist::from_file(dir.join("Info.plist")).ok()?;
+        let text = |k: &str| i.get(k).and_then(|v| v.as_string()).map(str::to_string);
+        Some((text("CFBundleIdentifier")?, text("CFBundleName").unwrap_or_else(|| "UseAlibi".into())))
+    };
+    let mut all: Vec<_> = one(app).into_iter().collect();
+    for e in std::fs::read_dir(app.join("PlugIns")).into_iter().flatten().flatten() {
+        if e.path().extension().is_some_and(|x| x == "appex") {
+            all.extend(one(&e.path()));
+        }
+    }
+    all
 }
 
 /// What a signed app says about itself: its name to iOS, and until when it opens.
@@ -289,6 +357,27 @@ fn expiry(profile: &[u8]) -> Option<u64> {
     t.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
+/// UA_KEEP is set on Windows, by the app that starts this. See files.rs.
+fn store() -> Box<dyn SideloadingStorage> {
+    let words = Box::new(KeyringStorage::new(STORE.into()));
+    match std::env::var_os("UA_KEEP") {
+        Some(d) if !d.is_empty() => Box::new(files::Files::new(d.into(), words)),
+        _ => words,
+    }
+}
+
+/// Who this computer is to Apple.
+fn identity() -> Result<RemoteV3AnisetteProvider, Wrong> {
+    let i = RemoteV3AnisetteProvider::default_provider()
+        .map_err(|e| from_report("network", e))?
+        .set_storage(store())
+        .set_serial_number("0".into());
+    Ok(match std::env::var("UA_ANISETTE") {
+        Ok(u) => i.set_url(&u),
+        Err(_) => i,
+    })
+}
+
 async fn code(rx: Lines, p: TwoFactorCallbackParams) -> Answer {
     say(json!({
         "ask": "code", "sms": p.sms, "choose": p.unknown, "wrong": p.last_error.is_some(),
@@ -309,36 +398,32 @@ async fn code(rx: Lines, p: TwoFactorCallbackParams) -> Answer {
     }
 }
 
+/// Apple says it in thousandths of a second, and has said it in seconds.
+fn ends(expiry: u64) -> u64 {
+    if expiry > 100_000_000_000 { expiry / 1000 } else { expiry }
+}
+
 async fn put_on(rx: Lines, q: Value) -> Result<Value, Wrong> {
     let text = |k: &str| q[k].as_str().unwrap_or("").to_string();
     let (email, password, app) = (text("email").trim().to_string(), text("password"), PathBuf::from(text("app")));
+    let sha256 = text("sha256");
     drop(q);
     if email.is_empty() || password.is_empty() {
         return Err(wrong("password", "empty"));
     }
-    if !app.exists() {
-        return Err(wrong("no_app", ""));
-    }
+    let app = take(&app, &sha256, OWN.get().ok_or_else(|| wrong("signing", "no folder"))?)?;
     let p = phone().await?;
     let state = check(&p).await?;
 
     at("login", 0.0);
-    let store = || Box::new(KeyringStorage::new(STORE.into()));
     // Since about 20 December 2026 Apple refuses roughly half of the identities a computer
     // signs in with (-29004). It says so before it looks at the account or the password, and
     // says the same about that identity every time, so only another one helps.
     let mut left = IDENTITIES;
     let mut account = loop {
-        let mut identity = RemoteV3AnisetteProvider::default_provider()
-            .map_err(|e| from_report("network", e))?
-            .set_storage(store())
-            .set_serial_number("0".into());
-        if let Ok(u) = std::env::var("UA_ANISETTE") {
-            identity = identity.set_url(&u);
-        }
         let asked = rx.clone();
         let tried = AppleAccount::builder(&email)
-            .anisette_provider(identity)
+            .anisette_provider(identity()?)
             .login(&password, move |x| {
                 let rx = asked.clone();
                 async move { Ok(code(rx, x).await) }
@@ -364,8 +449,14 @@ async fn put_on(rx: Lines, q: Value) -> Result<Value, Wrong> {
     drop(password);
 
     at("account", 0.0);
-    let session = DeveloperSession::from_account(&mut account).await.map_err(|e| from_report("apple", e))?;
-    let mut maker = SideloaderBuilder::<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>::new(session, email)
+    // As DeveloperSession::from_account does it, but the token is wanted afterwards.
+    let token = account.get_app_token("xcode.auth").await.map_err(|e| from_report("apple", e))?;
+    let adsid = account.spd.as_ref().and_then(|d| d.get("adsid")).and_then(|v| v.as_string()).unwrap_or("").to_string();
+    if adsid.is_empty() {
+        return Err(wrong("apple", "no account number"));
+    }
+    let session = DeveloperSession::new(token.clone(), adsid.clone(), account.grandslam_client.clone(), account.anisette_generator.clone());
+    let mut maker = SideloaderBuilder::<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>::new(session, email.clone())
         .team_selection(TeamSelection::First)
         // Never cancels a certificate: other apps of theirs may be signed with it.
         .max_certs_behavior(MaxCertsBehavior::Error)
@@ -403,11 +494,19 @@ async fn put_on(rx: Lines, q: Value) -> Result<Value, Wrong> {
     let team = team?;
 
     at("signing", 0.0);
+    // The one signing is about to use, made here if there is none. Renewing has to know it.
+    let certificate = CertificateIdentity::retrieve::<MaxCertsCallbackBox>(
+        MACHINE, &email, maker.get_dev_session(), &team, store().as_ref(), &MaxCertsBehavior::Error,
+    )
+    .await
+    .map_err(|e| from_report("signing", e))?;
+    let team_id = team.team_id.clone();
     let (signed, _) = maker
         .sign_app(app, Some(team), false, Some(|x: f32| async move { at("signing", x) }), None, None)
         .await
         .map_err(|e| from_report("signing", e))?;
     let (id, until) = facts(&signed)?;
+    let apps = parts(&signed);
 
     at("installing", 0.0);
     let done = install::install_app(&p, &signed, |x| at("installing", x as f32 / 100.0)).await;
@@ -420,7 +519,19 @@ async fn put_on(rx: Lines, q: Value) -> Result<Value, Wrong> {
     if let Err(e) = &key {
         say(json!({"note": "key", "why": e.code, "detail": e.detail}));
     }
-    Ok(json!({"done": true, "app_id": id, "until": until, "key": key.is_ok(), "devmode": state["devmode"]}))
+    // So that next week needs neither the cable nor the password. A key of its own, because
+    // the other one is the iPhone's alone.
+    let about = renew::About { adsid, token_ends: ends(token.expiry), team: team_id, udid: info.udid.clone(), apps, serial: certificate.get_serial_number(), until };
+    let renews = match pair(&p).await {
+        Ok(k) => renew::keep(&about, &token, &k).map_err(|e| from_report("store", e)),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = &renews {
+        // Half of it is of no use, and one of a former install would be about another one.
+        renew::forget();
+        say(json!({"note": "renew", "why": e.code, "detail": e.detail}));
+    }
+    Ok(json!({"done": true, "app_id": id, "until": until, "key": key.is_ok(), "devmode": state["devmode"], "renews": renews.is_ok()}))
 }
 
 async fn run(rx: Lines) -> Result<Value, Wrong> {
@@ -437,12 +548,37 @@ async fn run(rx: Lines) -> Result<Value, Wrong> {
             key(&phone().await?, q["app_id"].as_str().unwrap_or("")).await?;
             Ok(json!({"done": true, "key": true}))
         }
+        Some("renew") => renew::renew(q).await,
+        Some("saved") => Ok(renew::saved()),
+        Some("forget") => {
+            renew::forget();
+            Ok(json!({"done": true}))
+        }
         _ => Err(wrong("request", "unknown")),
     }
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    if let Ok(d) = own_folder() {
+        // The library unpacks into the temporary folder, under a name of its own choosing.
+        // SAFETY: nothing else runs yet.
+        for k in ["TEMP", "TMP", "TMPDIR"] {
+            unsafe { std::env::set_var(k, &d) };
+        }
+        let _ = OWN.set(d);
+    }
+    // Opening the tunnel needs more than the megabyte Windows gives a program's first thread.
+    let all = || {
+        let threads = tokio::runtime::Builder::new_multi_thread().thread_stack_size(ROOM).enable_all().build();
+        threads.expect("threads").block_on(work())
+    };
+    let _ = std::thread::Builder::new().stack_size(ROOM).spawn(all).map(|t| t.join());
+    std::process::exit(1);
+}
+
+const ROOM: usize = 8 << 20;
+
+async fn work() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     let _ = isideload::init();
@@ -456,7 +592,7 @@ async fn main() {
             false
         }
     };
-    std::process::exit(if ok { 0 } else { 1 });
+    leave(if ok { 0 } else { 1 });
 }
 
 #[cfg(test)]
@@ -473,8 +609,31 @@ mod tests {
     }
 
     #[test]
+    fn only_the_file_it_should_be() {
+        let d = own_folder().unwrap();
+        let (app, to) = (d.join("in.ipa"), d.join("own"));
+        std::fs::create_dir(&to).unwrap();
+        std::fs::write(&app, b"abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let got = take(&app, &abc.to_uppercase(), &to).ok().unwrap();
+        // Changed after it was looked at: not what is signed.
+        std::fs::write(&app, b"abd").unwrap();
+        assert_eq!(std::fs::read(&got).unwrap(), b"abc");
+        assert_eq!(take(&app, abc, &to).err().unwrap().code, "no_app");
+        assert!(take(&app, "", &to).is_ok());
+        assert_eq!(take(&d.join("none"), "", &to).err().unwrap().code, "no_app");
+        assert_ne!(own_folder().map(|x| (std::fs::remove_dir(&x), x).1).unwrap(), d);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
     fn versions() {
         assert_eq!((major("26.6.1"), major("9"), major("")), (26, 9, 0));
+    }
+
+    #[test]
+    fn the_end_of_a_token_is_in_seconds() {
+        assert_eq!((ends(1_830_000_000_000), ends(1_830_000_000)), (1_830_000_000, 1_830_000_000));
     }
 
     #[test]
