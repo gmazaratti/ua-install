@@ -17,6 +17,10 @@ rootcause = "0.13.0"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
 
+# 0.6.4 with one change, marked in src/auth/apple_account.rs: the sign-in names UseAlibi.
+[patch.crates-io]
+isideload = { path = "vendor/isideload" }
+
 [profile.release]
 strip = true
 lto = "thin"

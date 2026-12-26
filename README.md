@@ -32,4 +32,7 @@ came with UseAlibi:
 - macOS: `UseAlibi.app/Contents/Frameworks/iphone/ua-install`. Changing a file in the app breaks
   its signature, so sign it again afterwards: `codesign --force --deep -s - UseAlibi.app`
 
+`vendor/isideload` is [isideload](https://crates.io/crates/isideload) 0.6.4 (MIT) with one change, in
+`src/auth/apple_account.rs`: the sign-in says it comes from UseAlibi. Apple refuses one that does not.
+
 The other libraries, named in `Cargo.lock`, are under permissive licenses such as MIT and Apache-2.0.

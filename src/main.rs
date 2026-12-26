@@ -422,7 +422,8 @@ async fn put_on(rx: Lines, q: Value) -> Result<Value, Wrong> {
     let mut left = IDENTITIES;
     let mut account = loop {
         let asked = rx.clone();
-        let tried = AppleAccount::builder(&email)
+        let tried = // The address is part of what the password is proved with, and Apple keeps it in small letters.
+        AppleAccount::builder(&email.to_lowercase())
             .anisette_provider(identity()?)
             .login(&password, move |x| {
                 let rx = asked.clone();
